@@ -117,6 +117,23 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2026-116561. An AuthException thrown by secureResponse() must
+     * result in an HTTP 500 response rather than an HTTP 200 response.
+     */
+    @Test
+    public void testSecureResponseAuthExceptionReturns500() throws Exception {
+        registerDefaultProvider(TesterServerAuthModuleSecureResponseFail.class);
+
+        Tomcat tomcat = getTomcatInstance();
+        addContext(tomcat, "/a", "userA", "passwordA");
+
+        tomcat.start();
+
+        Assert.assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, doRequest("/a", "userA", "passwordA"));
+    }
+
+
     private void addContext(Tomcat tomcat, String contextPath, String user, String password) {
         Context ctx = tomcat.addContext(contextPath, null);
         Tomcat.addServlet(ctx, "servlet", new TesterServlet());
@@ -216,6 +233,19 @@ public class TestAuthenticatorBaseJaspic extends TomcatBaseTest {
 
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             return AuthStatus.SEND_FAILURE;
+        }
+    }
+
+
+    /*
+     * Authenticates the request as TesterServerAuthModulePassword does but
+     * always fails in secureResponse().
+     */
+    public static class TesterServerAuthModuleSecureResponseFail extends TesterServerAuthModulePassword {
+
+        @Override
+        public AuthStatus secureResponse(MessageInfo messageInfo, Subject serviceSubject) throws AuthException {
+            throw new AuthException("Test secureResponse failure");
         }
     }
 }
