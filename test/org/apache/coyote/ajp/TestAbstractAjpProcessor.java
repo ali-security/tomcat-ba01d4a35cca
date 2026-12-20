@@ -26,8 +26,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import javax.servlet.AsyncContext;
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -38,6 +41,7 @@ import org.junit.Test;
 
 import org.apache.catalina.Context;
 import org.apache.catalina.Globals;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.connector.Connector;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
@@ -896,6 +900,118 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
         validateCpong(ajpClient.cping());
 
         ajpClient.disconnect();
+    }
+
+
+    /*
+     * A large non-blocking write that cannot be written to the network
+     * immediately must be fully written before any subsequent AJP message
+     * (flush, end) so the response body is not split.
+     */
+    @Test
+    public void testLargeNonBlockingResponse() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+
+        Wrapper w = Tomcat.addServlet(ctx, "NonBlockingLargeWriteServlet", new NonBlockingLargeWriteServlet());
+        w.setAsyncSupported(true);
+        ctx.addServletMappingDecoded("/", "NonBlockingLargeWriteServlet");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        validateCpong(ajpClient.cping());
+
+        ajpClient.setUri("/");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        forwardMessage.end();
+
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage, null);
+        validateResponseHeaders(responseHeaders, 200, "200");
+
+        // Don't read for a while so the network buffers fill and the server
+        // has to buffer the remainder of the non-blocking write
+        Thread.sleep(2000);
+
+        long received = 0;
+        TesterAjpMessage message;
+        while (true) {
+            message = ajpClient.readMessage();
+            Assert.assertEquals((byte) 'A', message.buf[0]);
+            Assert.assertEquals((byte) 'B', message.buf[1]);
+            message.processHeader(false);
+            byte type = message.readByte();
+            if (type != 0x03) {
+                break;
+            }
+            int len = message.readInt();
+            for (int i = 0; i < len; i++) {
+                Assert.assertEquals("Body corrupted at [" + received + "]",
+                        NonBlockingLargeWriteServlet.expectedByte(received), message.buf[7 + i]);
+                received++;
+            }
+        }
+
+        // The end message must only arrive once the whole body has been sent
+        Assert.assertEquals(0x05, message.buf[4]);
+        Assert.assertEquals(NonBlockingLargeWriteServlet.BODY_SIZE, received);
+
+        // Double check the connection is still usable
+        validateCpong(ajpClient.cping());
+
+        ajpClient.disconnect();
+    }
+
+
+    private static class NonBlockingLargeWriteServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private static final int BODY_SIZE = 32 * 1024 * 1024;
+
+        static byte expectedByte(long pos) {
+            return (byte) ('A' + (pos % 26));
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            resp.setContentType("application/octet-stream");
+            resp.setContentLength(BODY_SIZE);
+
+            final AsyncContext ac = req.startAsync();
+            ac.setTimeout(60000);
+            final ServletOutputStream os = resp.getOutputStream();
+            os.setWriteListener(new WriteListener() {
+
+                private boolean written = false;
+
+                @Override
+                public void onWritePossible() throws IOException {
+                    if (written) {
+                        return;
+                    }
+                    written = true;
+                    byte[] body = new byte[BODY_SIZE];
+                    for (int i = 0; i < BODY_SIZE; i++) {
+                        body[i] = expectedByte(i);
+                    }
+                    os.write(body);
+                    // Complete without waiting for the write to finish
+                    ac.complete();
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    // Ignore
+                }
+            });
+        }
     }
 
 
